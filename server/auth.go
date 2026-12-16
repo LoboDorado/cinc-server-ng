@@ -343,9 +343,12 @@ func fileStoreOp(method string) string {
 }
 
 // orgFromPath extracts the organization name from an "/organizations/{org}/..."
-// request path, or "" if the path is not org-scoped.
+// request path, or "" if the path is not org-scoped. The compliance-profile
+// routes' "/compliance/organizations/{org}/..." form counts too: chef-client
+// signs those requests as the node's client, which lives in that org.
 func orgFromPath(path string) string {
 	const prefix = "/organizations/"
+	path = strings.TrimPrefix(path, "/compliance")
 	if !strings.HasPrefix(path, prefix) {
 		return ""
 	}

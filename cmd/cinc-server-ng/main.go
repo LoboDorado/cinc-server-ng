@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cinc-project/cinc-server-ng/internal/store/postgres"
 	"github.com/cinc-project/cinc-server-ng/server"
 )
 
@@ -33,22 +34,23 @@ func main() {
 
 // cliFlags holds the parsed command-line options.
 type cliFlags struct {
-	addr           string
-	orgsCSV        string
-	admin          string
-	keyFile        string
-	noAuth         bool
-	enforceACLs    bool
-	enforceACLsSet bool // whether --enforce-acls was passed explicitly
-	repo           string
-	state          string
-	webuiKey       string
-	storage        string
-	db             string
-	groupCommit    bool
-	initOnly       bool
-	statsUser      string
-	statsPassword  string
+	addr             string
+	orgsCSV          string
+	admin            string
+	keyFile          string
+	noAuth           bool
+	enforceACLs      bool
+	enforceACLsSet   bool // whether --enforce-acls was passed explicitly
+	repo             string
+	state            string
+	webuiKey         string
+	storage          string
+	db               string
+	groupCommit      bool
+	postgresMaxConns int
+	initOnly         bool
+	statsUser        string
+	statsPassword    string
 
 	tlsCert         string
 	tlsKey          string
@@ -60,6 +62,7 @@ type cliFlags struct {
 	dataCollectorToken     string
 	dataCollectorOpenProxy bool
 	dataCollectorTimeout   time.Duration
+	complianceProfilesURL  string
 }
 
 // hiddenFlags are registered and functional but omitted from usage/help output
@@ -82,9 +85,13 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.StringVar(&f.repo, "repo", "", "path to a chef-repo to load into the first org at startup")
 	fs.StringVar(&f.state, "state", "", "path to a full server-state directory to load at startup")
 	fs.StringVar(&f.webuiKey, "webui-key", "", "path to a webui public/private key for X-Ops-Request-Source: web impersonation (defaults to the admin key)")
-	fs.StringVar(&f.storage, "storage", envOr("CINC_SERVER_NG_STORAGE", "memory"), "storage backend: memory (ephemeral) or sqlite (durable)")
-	fs.StringVar(&f.db, "db", os.Getenv("CINC_SERVER_NG_DB"), "sqlite database file path (required when --storage sqlite)")
+	fs.StringVar(&f.storage, "storage", envOr("CINC_SERVER_NG_STORAGE", "memory"), "storage backend: memory (ephemeral), sqlite (durable, single instance), or postgres (durable, multi-pod)")
+	// No environment default: a postgres connection string carries a
+	// password, and a flag default is printed in the usage text for -h and for
+	// any flag-parse error. CINC_SERVER_NG_DB is applied after parsing.
+	fs.StringVar(&f.db, "db", "", "sqlite database file path, or postgres connection string, depending on --storage (required for sqlite/postgres; or CINC_SERVER_NG_DB)")
 	fs.BoolVar(&f.groupCommit, "sqlite-group-commit", true, "batch concurrent sqlite writes into shared transactions: much higher write throughput and far better tail latency under fleet load, at a few microseconds more on a serialized single-client write; pass --sqlite-group-commit=false to opt out")
+	fs.IntVar(&f.postgresMaxConns, "postgres-max-conns", 10, "maximum postgres connections per process (ignored unless --storage postgres)")
 	fs.StringVar(&f.statsUser, "stats-user", envOr("CINC_SERVER_NG_STATS_USER", server.DefaultStatsUser), "HTTP Basic user for GET /_stats")
 	// The password's flag default stays empty so a value taken from the
 	// environment never appears in --help; the environment is applied after
@@ -103,6 +110,7 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.StringVar(&f.dataCollectorToken, "data-collector-token", "", "pre-shared token forwarded as X-Data-Collector-Token on the signed data-collector route (or CINC_SERVER_NG_DATA_COLLECTOR_TOKEN, which keeps it off the command line)")
 	fs.BoolVar(&f.dataCollectorOpenProxy, "data-collector-open-proxy", false, "also serve POST /data-collector: unauthenticated, no org, relays requests verbatim to --data-collector-url (needed for reporters that cannot sign a request); anyone who can reach this port can use it, so it is off by default")
 	fs.DurationVar(&f.dataCollectorTimeout, "data-collector-timeout", 30*time.Second, "how long to wait for the data collector endpoint before failing a proxied request with 502")
+	fs.StringVar(&f.complianceProfilesURL, "compliance-profiles-url", os.Getenv("CINC_SERVER_NG_COMPLIANCE_PROFILES_URL"), "cinc-collector profile store API base (http(s)://<host>/api/v0/profiles) that chef-client's chef-server compliance fetcher downloads profiles from, through the server, with --data-collector-token; leave unset to disable those routes")
 
 	fs.Usage = func() {
 		fmt.Fprintf(out, "Usage of cinc-server-ng:\n")
@@ -129,6 +137,9 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 			f.enforceACLsSet = true
 		}
 	})
+	if f.db == "" {
+		f.db = os.Getenv("CINC_SERVER_NG_DB")
+	}
 	if f.statsPassword == "" {
 		f.statsPassword = os.Getenv("CINC_SERVER_NG_STATS_PASSWORD")
 	}
@@ -146,6 +157,8 @@ func run(args []string, out io.Writer) error {
 			return nil
 		case "healthcheck":
 			return healthcheck(args[1:], out)
+		case "migrate":
+			return runMigrate(args[1:], out)
 		}
 	}
 
@@ -192,6 +205,7 @@ func run(args []string, out io.Writer) error {
 		StatsPassword: f.statsPassword,
 
 		SQLiteGroupCommit: f.groupCommit,
+		PostgresMaxConns:  f.postgresMaxConns,
 
 		ExternalURL: f.externalURL,
 		TLSCertFile: f.tlsCert,
@@ -201,6 +215,7 @@ func run(args []string, out io.Writer) error {
 		DataCollectorToken:     f.dataCollectorToken,
 		DataCollectorOpenProxy: f.dataCollectorOpenProxy,
 		DataCollectorTimeout:   f.dataCollectorTimeout,
+		ComplianceProfilesURL:  f.complianceProfilesURL,
 	})
 	if err != nil {
 		return err
@@ -217,10 +232,13 @@ func run(args []string, out io.Writer) error {
 	// --init seeds the store (bootstrap plus any --state/--repo load happened in
 	// server.New) and exits without serving, leaving a populated database behind.
 	if f.initOnly {
-		if f.storage == "sqlite" {
+		switch f.storage {
+		case "sqlite":
 			fmt.Fprintf(out, "initialized sqlite database %s; exiting without serving\n", f.db)
-		} else {
-			fmt.Fprintln(out, "initialized in-memory store; nothing persisted (use --storage sqlite --db to pre-bake a database)")
+		case "postgres":
+			fmt.Fprintf(out, "initialized; exiting without serving (run \"cinc-server-ng migrate --storage postgres --db ...\" first if you have not)\n")
+		default:
+			fmt.Fprintln(out, "initialized in-memory store; nothing persisted (use --storage sqlite --db, or --storage postgres --db <dsn>, for durable storage)")
 		}
 		return srv.Stop(context.Background())
 	}
@@ -231,9 +249,12 @@ func run(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "cinc-server-ng listening on %s\n", srv.URL())
 	fmt.Fprintf(out, "  orgs: %s\n  admin user: %s (auth %s, acl-enforcement %s)\n",
 		f.orgsCSV, srv.AdminName(), authState(f.noAuth), enforceState(f.enforceACLs))
-	if f.storage == "sqlite" {
+	switch f.storage {
+	case "sqlite":
 		fmt.Fprintf(out, "  storage: sqlite (%s)\n", f.db)
-	} else {
+	case "postgres":
+		fmt.Fprintf(out, "  storage: postgres (%s)\n", postgres.RedactDSN(f.db))
+	default:
 		fmt.Fprintf(out, "  storage: memory (ephemeral)\n")
 	}
 	if f.repo != "" {
@@ -261,6 +282,9 @@ func run(args []string, out io.Writer) error {
 		if f.dataCollectorOpenProxy {
 			fmt.Fprintln(out, "  data collector: unauthenticated open proxy enabled at /data-collector")
 		}
+	}
+	if f.complianceProfilesURL != "" {
+		fmt.Fprintf(out, "  compliance profiles: from %s\n", f.complianceProfilesURL)
 	}
 
 	sigs := make(chan os.Signal, 2)
@@ -308,6 +332,42 @@ func serveUntilSignal(srv *server.Server, sigs <-chan os.Signal, delay, timeout 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return srv.Stop(ctx)
+}
+
+// runMigrate applies every pending postgres migration, as the explicit
+// `cinc-server-ng migrate` step -- never run automatically at server boot
+// (unlike sqlite, which migrates inside Open on every start): with N pods
+// starting concurrently against a shared database, auto-migrating would
+// race. sqlite needs no equivalent command; it has none.
+func runMigrate(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("cinc-server-ng migrate", flag.ContinueOnError)
+	fs.SetOutput(out)
+	storage := fs.String("storage", envOr("CINC_SERVER_NG_STORAGE", ""), `must be "postgres"; sqlite migrates automatically at boot and needs no explicit step`)
+	// Empty default, as in parseFlags: the usage text must not print a
+	// password from CINC_SERVER_NG_DB.
+	db := fs.String("db", "", "postgres connection string to migrate (or CINC_SERVER_NG_DB)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if *db == "" {
+		*db = os.Getenv("CINC_SERVER_NG_DB")
+	}
+	if *storage != "postgres" {
+		return fmt.Errorf(`migrate only supports --storage postgres (got %q)`, *storage)
+	}
+	if *db == "" {
+		return errors.New("migrate --storage postgres requires --db (or CINC_SERVER_NG_DB)")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := postgres.Migrate(ctx, *db); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	fmt.Fprintln(out, "postgres database migrated to the latest schema")
+	return nil
 }
 
 // envOr returns the value of environment variable key, or def when it is unset

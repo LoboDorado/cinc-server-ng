@@ -160,6 +160,16 @@ func newGroupIndexCache() *groupIndexCache {
 	return &groupIndexCache{m: map[string]*groupIndex{}}
 }
 
+// dropAll discards every cached index, across every org -- see
+// searchIndexes.dropAll (searchindex.go) for why: used after a postgres
+// NOTIFY listener reconnect, where a write made during the gap would
+// otherwise never be noticed.
+func (c *groupIndexCache) dropAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m = map[string]*groupIndex{}
+}
+
 // get returns an index current as of the org's groups generation, rebuilding it
 // if groups have been written since the cached one was built.
 func (c *groupIndexCache) get(org *store.Org) (*groupIndex, error) {

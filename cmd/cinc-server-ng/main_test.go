@@ -248,3 +248,74 @@ func TestStatsBanner(t *testing.T) {
 		})
 	}
 }
+
+// A postgres --db is a connection string with a password in it, and the
+// container image passes it as CINC_SERVER_NG_DB. A flag default shows up in
+// the usage text printed for -h and for any flag-parse error, which lands in
+// the pod's logs, so the environment must be applied after parsing instead.
+const envDSN = "postgres://svc:db-secret@db.example.com:5432/cinc?sslmode=disable"
+
+func TestDBFromEnvNotInUsage(t *testing.T) {
+	t.Setenv("CINC_SERVER_NG_DB", envDSN)
+	f, err := parseFlags(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if f.db != envDSN {
+		t.Errorf("db = %q, want the CINC_SERVER_NG_DB value", f.db)
+	}
+
+	for _, args := range [][]string{{"-h"}, {"--no-such-flag"}} {
+		var buf bytes.Buffer
+		if _, err := parseFlags(args, &buf); err == nil {
+			t.Fatalf("parseFlags(%v) succeeded, want an error", args)
+		}
+		if strings.Contains(buf.String(), "db-secret") {
+			t.Errorf("parseFlags(%v) usage leaks the database password:\n%s", args, buf.String())
+		}
+		if !strings.Contains(buf.String(), "-db") {
+			t.Errorf("parseFlags(%v) usage should document -db:\n%s", args, buf.String())
+		}
+	}
+}
+
+func TestDBFlagOverridesEnv(t *testing.T) {
+	t.Setenv("CINC_SERVER_NG_DB", envDSN)
+	f, err := parseFlags([]string{"--db", "/var/lib/cinc.db"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if f.db != "/var/lib/cinc.db" {
+		t.Errorf("db = %q, want /var/lib/cinc.db", f.db)
+	}
+}
+
+func TestMigrateDBFromEnvNotInUsage(t *testing.T) {
+	t.Setenv("CINC_SERVER_NG_DB", envDSN)
+	for _, args := range [][]string{{"-h"}, {"--no-such-flag"}} {
+		var buf bytes.Buffer
+		_ = runMigrate(args, &buf)
+		if strings.Contains(buf.String(), "db-secret") {
+			t.Errorf("runMigrate(%v) usage leaks the database password:\n%s", args, buf.String())
+		}
+		if !strings.Contains(buf.String(), "-db") {
+			t.Errorf("runMigrate(%v) usage should document -db:\n%s", args, buf.String())
+		}
+	}
+}
+
+// migrate still reads CINC_SERVER_NG_DB when --db is absent: it gets as far
+// as connecting (to a port nothing listens on), not "requires --db".
+func TestMigrateDBFromEnv(t *testing.T) {
+	t.Setenv("CINC_SERVER_NG_DB", "postgres://svc:db-secret@127.0.0.1:1/cinc?sslmode=disable&connect_timeout=2")
+	err := runMigrate([]string{"--storage", "postgres"}, io.Discard)
+	if err == nil {
+		t.Fatal("runMigrate against a closed port succeeded")
+	}
+	if strings.Contains(err.Error(), "requires --db") {
+		t.Errorf("runMigrate ignored CINC_SERVER_NG_DB: %v", err)
+	}
+	if strings.Contains(err.Error(), "db-secret") {
+		t.Errorf("runMigrate error leaks the database password: %v", err)
+	}
+}

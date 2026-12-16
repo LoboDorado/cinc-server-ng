@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
@@ -192,6 +193,17 @@ func newSearchIndexes() *searchIndexes {
 
 func indexKey(org, coll string) string { return org + "\x00" + coll }
 
+// splitIndexKey reverses indexKey, for callers that need to recover the
+// (org, collection) pair from a registry key (see WarmSearchKeys in
+// replay.go).
+func splitIndexKey(key string) (org, coll string, ok bool) {
+	i := strings.IndexByte(key, '\x00')
+	if i < 0 {
+		return "", "", false
+	}
+	return key[:i], key[i+1:], true
+}
+
 // get returns the index for a collection, building it on first use.
 //
 // The build inserts the (write-locked) index into the registry before reading
@@ -254,6 +266,18 @@ func (s *searchIndexes) observe(ev store.Event) {
 		return
 	}
 	idx.putRaw(ev.Key, ev.Value)
+}
+
+// dropAll discards every cached index, across every org -- used after a
+// postgres NOTIFY listener loses and regains its connection (see
+// server/postgres_notify.go): a write committed by a peer during the gap
+// would otherwise never be noticed, since nothing but the listener itself
+// would know to look. The existing lazy-build-on-first-access path in get
+// does the rest.
+func (s *searchIndexes) dropAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m = map[string]*collIndex{}
 }
 
 // dropOrg discards every index belonging to an organization, so a name that is

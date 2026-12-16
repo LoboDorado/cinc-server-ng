@@ -48,6 +48,24 @@ func (u *userNames) observe(ev store.Event) {
 	}
 }
 
+// resync rebuilds the set from scratch -- used by the postgres notify
+// bridge after a LISTEN reconnect, when a "users" write made during the gap
+// might otherwise never be noticed.
+func (u *userNames) resync(st *store.Store) error {
+	names, err := st.Global().Keys("users")
+	if err != nil {
+		return err
+	}
+	fresh := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		fresh[n] = struct{}{}
+	}
+	u.mu.Lock()
+	u.names = fresh
+	u.mu.Unlock()
+	return nil
+}
+
 func (u *userNames) has(name string) bool {
 	u.mu.RLock()
 	defer u.mu.RUnlock()

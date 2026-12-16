@@ -59,6 +59,10 @@ type API struct {
 	// data-collector routes (see data_collector.go). Nil fields/proxies mean
 	// the corresponding route is not registered.
 	dataCollector dataCollectorConfig
+	// complianceProfiles holds the profile store the compliance-profile
+	// routes download from (see compliance_profiles.go). A nil base means
+	// the routes are not registered.
+	complianceProfiles complianceProfilesConfig
 }
 
 // Option configures an API at construction time.
@@ -160,6 +164,7 @@ func (a *API) Handler() http.Handler {
 	a.registerServerAdminRoutes(mux)
 	a.registerServerEndpoints(mux)
 	a.registerDataCollectorRoutes(mux)
+	a.registerComplianceProfileRoutes(mux)
 
 	a.routes = mux.patterns
 

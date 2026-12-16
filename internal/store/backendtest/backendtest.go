@@ -33,6 +33,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	t.Run("DeleteOrgDropsData", func(t *testing.T) { testDeleteOrgDropsData(t, newBackend(t)) })
 	t.Run("DeleteOrgIsolation", func(t *testing.T) { testDeleteOrgIsolation(t, newBackend(t)) })
 	t.Run("SortOrderFidelity", func(t *testing.T) { testSortOrderFidelity(t, newBackend(t)) })
+	t.Run("ControlBytesInNames", func(t *testing.T) { testControlBytesInNames(t, newBackend(t)) })
 	t.Run("OpaqueBodies", func(t *testing.T) { testOpaqueBodies(t, newBackend(t)) })
 	t.Run("Concurrency", func(t *testing.T) { testConcurrency(t, newBackend(t)) })
 	t.Run("TxCommit", func(t *testing.T) { testTxCommit(t, newBackend(t)) })
@@ -314,6 +315,88 @@ func testSortOrderFidelity(t *testing.T, b store.Backend) {
 	}
 	if fmt.Sprint(gotOrgs) != fmt.Sprint(wantOrgs) {
 		t.Fatalf("ListOrgs order diverges:\n got=%v\nwant=%v", gotOrgs, wantOrgs)
+	}
+}
+
+// testControlBytesInNames asserts keys and collection names may hold any byte
+// a Go string can, NUL included, and still round-trip exactly and sort as
+// sort.Strings does. The API relies on it: group-membership rows are keyed
+// group+"\x00"+kind+"\x00"+actor (internal/api/groupmembers.go), and a
+// backend that can't store NUL (a Postgres TEXT column can't) fails every
+// client registration's join to the "clients" group.
+func testControlBytesInNames(t *testing.T, b store.Backend) {
+	keys := []string{
+		"clients\x00clients\x00web01.example.com",
+		"clients\x00users\x00alice",
+		"admins\x00users\x00pivotal",
+		"a", "a\x00", "a\x00\x00", "a\x01", "a\x01\x01", "a\x01\x02", "a\x02", "a\x00b", "a\x01b",
+	}
+	for _, k := range keys {
+		mustPut(t, b, "acme", "group_members", k, fmt.Sprintf(`{"k":%q}`, k))
+	}
+	for _, k := range keys {
+		got, ok, err := b.Get("acme", "group_members", k)
+		if err != nil || !ok {
+			t.Fatalf("Get(%q) = ok %v, err %v", k, ok, err)
+		}
+		if want := fmt.Sprintf(`{"k":%q}`, k); string(got) != want {
+			t.Fatalf("Get(%q) = %s, want %s", k, got, want)
+		}
+		if _, ok, err := b.Meta("acme", "group_members", k); err != nil || !ok {
+			t.Fatalf("Meta(%q) = ok %v, err %v", k, ok, err)
+		}
+	}
+
+	want := append([]string(nil), keys...)
+	sort.Strings(want)
+	got, err := b.Keys("acme", "group_members")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprintf("%q", got) != fmt.Sprintf("%q", want) {
+		t.Fatalf("Keys diverge from sort.Strings:\n got=%q\nwant=%q", got, want)
+	}
+	// Range promises no order (the memory backend iterates a map), only the
+	// exact set of keys.
+	var ranged []string
+	if err := b.Range("acme", "group_members", func(key string, _ []byte) bool {
+		ranged = append(ranged, key)
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(ranged)
+	if fmt.Sprintf("%q", ranged) != fmt.Sprintf("%q", want) {
+		t.Fatalf("Range keys differ from the keys put:\n got=%q\nwant=%q", ranged, want)
+	}
+
+	if err := b.Create("acme", "group_members", keys[0], []byte(`{}`), store.Stamp{}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("Create over an existing NUL-bearing key = %v, want ErrConflict", err)
+	}
+	old, existed, err := b.Delete("acme", "group_members", keys[0])
+	if err != nil || !existed || !bytes.Contains(old, []byte("web01")) {
+		t.Fatalf("Delete(%q) = %s, %v, %v", keys[0], old, existed, err)
+	}
+	if _, ok, _ := b.Get("acme", "group_members", keys[0]); ok {
+		t.Fatalf("Get(%q) after Delete still found it", keys[0])
+	}
+	if _, ok, _ := b.Get("acme", "group_members", keys[1]); !ok {
+		t.Fatalf("Delete(%q) took %q with it", keys[0], keys[1])
+	}
+
+	// A collection name carries the same guarantee.
+	coll := "users_keys\x00alice"
+	mustPut(t, b, "acme", coll, "default", `{}`)
+	colls, err := b.Collections("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, c := range colls {
+		found = found || c == coll
+	}
+	if !found {
+		t.Fatalf("Collections = %q, want it to include %q", colls, coll)
 	}
 }
 

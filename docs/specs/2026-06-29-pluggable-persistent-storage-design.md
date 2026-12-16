@@ -38,6 +38,11 @@ only persists opaque bytes.
 ## Non-Goals
 
 - **HA / clustering / multi-node.** Single process only. (Explicitly out of scope.)
+  **Superseded**: a later Postgres backend (`internal/store/postgres`) brings
+  active-active multi-pod support in scope after all — every pod reads and
+  writes, kept consistent via Postgres `LISTEN`/`NOTIFY` plus a polling
+  safety net. `memory`/`sqlite` remain exactly what this spec describes,
+  single-process only, unchanged.
 - **External search.** Search stays in-process, scanning through the store; no Solr/
   Elasticsearch. (A seam for DB-native indexing is noted but not built here.)
 - **Full erchef endpoint parity.** That is a separate, ongoing completeness effort
@@ -47,7 +52,10 @@ only persists opaque bytes.
   already genuine Mixlib signature verification; passwords are already stashed. This
   spec makes them durable, nothing more.
 - **Postgres/RDS implementation.** The interface is designed so Postgres is a later
-  drop-in; only `memory` and `sqlite` are built now.
+  drop-in; only `memory` and `sqlite` are built now. **Superseded**: the Postgres
+  backend has since been built — see `internal/store/postgres`, whose
+  LISTEN/NOTIFY cache sync lets several server processes share one
+  database. This spec's "single process only" framing above predates it.
 
 ## Background: what exists today
 

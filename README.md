@@ -379,6 +379,31 @@ reachable only from where that reporter runs.
 `--data-collector-timeout` (default 30s) bounds how long a proxied request
 waits before failing with 502, the same default Chef Infra Server uses.
 
+### Compliance profiles
+
+`--compliance-profiles-url` serves the InSpec profiles chef-client downloads
+in its Compliance Phase with `node['audit']['fetcher'] = 'chef-server'`, from
+a profile store with Cinc Collector's API:
+
+```sh
+./cinc-server-ng --data-collector-url https://collector.example.com/data-collector/v0 \
+  --compliance-profiles-url https://collector.example.com/api/v0/profiles \
+  --data-collector-token "$COLLECTOR_TOKEN"
+```
+
+A profile listed as `{ 'compliance' => '<namespace>/<name>' }` in
+`node['audit']['profiles']`, with an optional `'version'`, makes chef-client
+request `GET /compliance/organizations/{org}/owners/{owner}/compliance/{name}[/version/{version}]/tar`,
+signed with its own key. The server answers from
+`{url}/{owner}/{name}[/{version}]/tar?org={org}`, sending `--data-collector-token`
+as a bearer token, so nodes never hold it. The owner is the profile's namespace
+in the store: `{ 'compliance' => 'security/cis-rhel9' }` is namespace
+`security`, profile `cis-rhel9`. Without a version, the store returns the
+highest one. The token needs `profiles:read` (Cinc Collector's `server`
+preset). Only the org's clients and members may
+download its profiles. A missing profile is a 404, and the store refusing the
+server's token (for example, a token scoped to another org) is a 502.
+
 ## Compatibility with Chef Infra Server
 
 Fidelity is the point of this project, so it is tested three ways, each

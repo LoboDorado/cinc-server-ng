@@ -27,6 +27,7 @@ import (
 	"github.com/cinc-project/cinc-server-ng/internal/repo"
 	"github.com/cinc-project/cinc-server-ng/internal/state"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
+	"github.com/cinc-project/cinc-server-ng/internal/store/postgres"
 	"github.com/cinc-project/cinc-server-ng/internal/store/sqlite"
 )
 
@@ -86,6 +87,9 @@ type Options struct {
 	// transactions for higher throughput, at a small single-client latency cost.
 	// Ignored unless Storage is "sqlite".
 	SQLiteGroupCommit bool
+	// PostgresMaxConns caps the postgres connection pool size per process.
+	// Ignored unless Storage is "postgres". Defaults to 10.
+	PostgresMaxConns int
 	// StatsUser is the HTTP Basic user name that GET /_stats accepts. As on
 	// Chef Infra Server, /_stats is not protected by Mixlib signing but by Basic
 	// auth (nginx's job there). Defaults to "statsuser", Chef Infra Server's.
@@ -134,6 +138,16 @@ type Options struct {
 	// downstream data-collector service before failing the proxied request
 	// with 502 (data_collector['timeout']). Defaults to 30s.
 	DataCollectorTimeout time.Duration
+	// ComplianceProfilesURL is the API base of the profile store that the
+	// compliance-profile routes download from: cinc-collector's
+	// http(s)://<host>/api/v0/profiles. chef-client's chef-server fetcher
+	// asks for GET [/compliance]/organizations/{org}/owners/{owner}/
+	// compliance/{profile}[/version/{version}]/tar, which the server serves
+	// from {ComplianceProfilesURL}/{profile}[/{version}]/tar?org={org},
+	// sending DataCollectorToken as a bearer token and bounded by
+	// DataCollectorTimeout. Leave it empty (the default) to leave those
+	// routes unregistered.
+	ComplianceProfilesURL string
 }
 
 func (o *Options) withDefaults() {
@@ -164,11 +178,16 @@ func (o *Options) withDefaults() {
 	if o.DataCollectorTimeout == 0 {
 		o.DataCollectorTimeout = 30 * time.Second
 	}
+	if o.PostgresMaxConns == 0 {
+		o.PostgresMaxConns = 10
+	}
 }
 
 // buildStore constructs the data store for the given options: an injected Backend
 // if provided, otherwise the selected Storage backend — in-memory by default (the
-// ephemeral "zero" experience) or SQLite (durable) when Storage is "sqlite".
+// ephemeral "zero" experience), SQLite (durable, single process) when Storage is
+// "sqlite", or Postgres (durable, shareable by multiple processes — see
+// internal/store/postgres) when Storage is "postgres".
 func buildStore(opts Options) (*store.Store, error) {
 	if opts.Backend != nil {
 		return store.NewWithBackend(opts.Backend), nil
@@ -189,8 +208,17 @@ func buildStore(opts Options) (*store.Store, error) {
 			return nil, fmt.Errorf("open sqlite %q: %w", opts.DB, err)
 		}
 		return store.NewWithBackend(b), nil
+	case "postgres":
+		if opts.DB == "" {
+			return nil, errors.New(`storage "postgres" requires a connection string (Options.DB / --db)`)
+		}
+		b, err := postgres.Open(context.Background(), opts.DB, int32(opts.PostgresMaxConns))
+		if err != nil {
+			return nil, fmt.Errorf("open postgres %q: %w", postgres.RedactDSN(opts.DB), err)
+		}
+		return store.NewWithBackend(b), nil
 	default:
-		return nil, fmt.Errorf("unknown storage %q (want %q or %q)", opts.Storage, "memory", "sqlite")
+		return nil, fmt.Errorf("unknown storage %q (want %q, %q or %q)", opts.Storage, "memory", "sqlite", "postgres")
 	}
 }
 
@@ -207,6 +235,15 @@ const serverKeyAdmin = "admin"
 
 // serverKeyValidator names the server_keys entry for an org's validator key.
 func serverKeyValidator(org string) string { return "validator:" + org }
+
+// serverKeyFileStore and serverKeyStatsPassword are the server_keys entries
+// the postgres backend uses to make these two secrets consistent across
+// pods (see their use in New, below). memory/sqlite never read or write
+// these: both secrets stay per-process-random there, unchanged.
+const (
+	serverKeyFileStore     = "filestore"
+	serverKeyStatsPassword = "stats_password"
+)
 
 // loadServerKey reads a persisted bootstrap private key from the global
 // server_keys collection. It returns (key, fresh, err): fresh is true when no key
@@ -247,7 +284,8 @@ type Server struct {
 	fileStoreKey  []byte         // signs/verifies pre-signed cookbook file-store URLs
 	api           *api.API
 	url           string
-	certs         *certLoader // nil unless serving TLS
+	certs         *certLoader   // nil unless serving TLS
+	pgBridge      *notifyBridge // non-nil only when the store is postgres-backed
 }
 
 // upgradeOrgACLs brings every org in st to erchef's org ACL policy (see
@@ -347,6 +385,11 @@ func New(opts Options) (*Server, error) {
 			return nil, fmt.Errorf("data collector URL %q: must be an absolute http(s) URL", opts.DataCollectorURL)
 		}
 	}
+	if opts.ComplianceProfilesURL != "" {
+		if u, err := url.Parse(opts.ComplianceProfilesURL); err != nil || u.Scheme == "" || u.Host == "" {
+			return nil, fmt.Errorf("compliance profiles URL %q: must be an absolute http(s) URL", opts.ComplianceProfilesURL)
+		}
+	}
 	var certs *certLoader
 	if opts.TLSCertFile != "" || opts.TLSKeyFile != "" {
 		var err error
@@ -369,109 +412,202 @@ func New(opts Options) (*Server, error) {
 	// restart on a populated store keeps stable credentials rather than
 	// regenerating them and invalidating existing clients. On the in-memory backend
 	// the store always starts empty, so this is identical to a clean bootstrap.
-	adminPriv, adminFresh, err := loadServerKey(st, serverKeyAdmin)
-	if err != nil {
-		return nil, err
-	}
-	type orgPlan struct {
-		name   string
-		priv   *rsa.PrivateKey
-		create bool
-	}
-	plans := make([]orgPlan, len(opts.Orgs))
-	nGen := 0
-	if adminFresh {
-		nGen++
-	}
-	for i, name := range opts.Orgs {
-		priv, fresh, err := loadServerKey(st, serverKeyValidator(name))
+	//
+	// The whole sequence below -- key load-or-generate, org creation, the ACL/
+	// password upgrades, and the two store-backed secrets further down -- runs
+	// as one closure so it can be wrapped in a single Postgres advisory lock
+	// when the store is postgres-backed (see below). Two pods booting
+	// concurrently against an empty postgres database would otherwise race:
+	// both could see a "fresh" check-then-act and try to create the same org,
+	// and the loser's ErrConflict would propagate out of New as a hard
+	// failure -- the losing pod would crash, not just waste a keygen.
+	// Serializing the *entire* sequence, not just sub-parts of it, means the
+	// second pod's checks always see the first pod's already-committed
+	// results instead: the race disappears as a byproduct of locking the
+	// right scope. memory/sqlite run this closure directly, unlocked, so
+	// their behavior is byte-for-byte unchanged.
+	var (
+		adminPriv     *rsa.PrivateKey
+		webuiPub      *rsa.PublicKey
+		validatorKeys map[string][]byte
+		fileStoreKey  []byte
+	)
+	bootstrap := func() error {
+		var adminFresh bool
+		var err error
+		adminPriv, adminFresh, err = loadServerKey(st, serverKeyAdmin)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		plans[i] = orgPlan{name: name, priv: priv, create: fresh}
-		if fresh {
+		type orgPlan struct {
+			name   string
+			priv   *rsa.PrivateKey
+			create bool
+		}
+		plans := make([]orgPlan, len(opts.Orgs))
+		nGen := 0
+		if adminFresh {
 			nGen++
 		}
-	}
+		for i, name := range opts.Orgs {
+			priv, fresh, err := loadServerKey(st, serverKeyValidator(name))
+			if err != nil {
+				return err
+			}
+			plans[i] = orgPlan{name: name, priv: priv, create: fresh}
+			if fresh {
+				nGen++
+			}
+		}
 
-	// RSA-2048 generation is the dominant startup cost; generate only the keys we
-	// actually need — all of them on a fresh store, none on a clean restart — in
-	// parallel.
-	gen, err := generateKeys(nGen)
-	if err != nil {
-		return nil, err
-	}
-	gi := 0
-	if adminFresh {
-		adminPriv = gen[gi]
-		gi++
-	}
-	for i := range plans {
-		if plans[i].create {
-			plans[i].priv = gen[gi]
+		// RSA-2048 generation is the dominant startup cost; generate only the
+		// keys we actually need — all of them on a fresh store, none on a
+		// clean restart — in parallel.
+		gen, err := generateKeys(nGen)
+		if err != nil {
+			return err
+		}
+		gi := 0
+		if adminFresh {
+			adminPriv = gen[gi]
 			gi++
 		}
-	}
+		for i := range plans {
+			if plans[i].create {
+				plans[i].priv = gen[gi]
+				gi++
+			}
+		}
 
-	// On a fresh store, write the admin user record and persist its private key.
-	if adminFresh {
-		pubPEM, err := auth.EncodePublicKeyPEM(&adminPriv.PublicKey)
-		if err != nil {
+		// On a fresh store, write the admin user record and persist its private key.
+		if adminFresh {
+			pubPEM, err := auth.EncodePublicKeyPEM(&adminPriv.PublicKey)
+			if err != nil {
+				return err
+			}
+			adminDoc := fmt.Sprintf(`{"username":%q,"admin":true,"public_key":%q}`, opts.AdminName, string(pubPEM))
+			if err := st.Global().Put("users", opts.AdminName, []byte(adminDoc)); err != nil {
+				return err
+			}
+			if err := storeServerKey(st, serverKeyAdmin, adminPriv); err != nil {
+				return err
+			}
+		}
+
+		validatorKeys = make(map[string][]byte, len(opts.Orgs))
+		for _, p := range plans {
+			if !p.create {
+				// Org was bootstrapped on a prior run; reuse its stored validator key.
+				validatorKeys[p.name] = auth.EncodePrivateKeyPEM(p.priv)
+				continue
+			}
+			validator, err := api.CreateOrganizationWithKey(st, p.name, p.name, p.priv)
+			if err != nil {
+				return fmt.Errorf("create org %q: %w", p.name, err)
+			}
+			validatorKeys[p.name] = validator
+			if err := storeServerKey(st, serverKeyValidator(p.name), p.priv); err != nil {
+				return err
+			}
+		}
+
+		// Orgs a durable store already held may have been created by an older
+		// version, whose stored clients container ACL predates erchef's org policy.
+		if err := upgradeOrgACLs(st); err != nil {
+			return err
+		}
+
+		// Versions before typed ACL entries stored one untyped actors list per
+		// entry. It is converted before anything can create a client named like a
+		// user (see api.UpgradeACLActors).
+		if err := upgradeACLActors(st); err != nil {
+			return err
+		}
+
+		// Versions before password hashing stored passwords as plain text.
+		if err := upgradePasswords(st); err != nil {
+			return err
+		}
+
+		// The cookbook file store cannot use Mixlib signing (clients transfer
+		// file bodies at URLs the server hands them, unsigned), so with
+		// authentication on it is protected by pre-signed URLs instead. On
+		// memory/sqlite the key is per-process: grants are short-lived and
+		// never persisted, so a restart simply invalidates any still-
+		// outstanding URL -- unchanged, intentional behavior there. On
+		// postgres, where more than one process may serve requests at once, a
+		// URL signed by one pod must still verify on another, so the key is
+		// instead generated once and persisted the same "get; if absent,
+		// generate and store" way the admin/validator keys above already are.
+		if !opts.DisableAuth {
+			if _, ok := st.Backend().(*postgres.Backend); ok {
+				raw, ok, err := st.Global().Get(serverKeysColl, serverKeyFileStore)
+				if err != nil {
+					return err
+				}
+				if ok {
+					fileStoreKey = raw
+				} else {
+					fileStoreKey = make([]byte, 32)
+					if _, err := rand.Read(fileStoreKey); err != nil {
+						return fmt.Errorf("generate file store key: %w", err)
+					}
+					if err := st.Global().Put(serverKeysColl, serverKeyFileStore, fileStoreKey); err != nil {
+						return err
+					}
+				}
+			} else {
+				fileStoreKey = make([]byte, 32)
+				if _, err := rand.Read(fileStoreKey); err != nil {
+					return fmt.Errorf("generate file store key: %w", err)
+				}
+			}
+		}
+
+		// No fixed default password: one shipped in the source would be
+		// public. A fresh one per process is what an unconfigured memory/
+		// sqlite server gets instead, unchanged. postgres persists and
+		// shares it the same way as fileStoreKey above, for the same reason.
+		if opts.StatsPassword == "" {
+			if _, ok := st.Backend().(*postgres.Backend); ok {
+				raw, ok, err := st.Global().Get(serverKeysColl, serverKeyStatsPassword)
+				if err != nil {
+					return err
+				}
+				if ok {
+					opts.StatsPassword = string(raw)
+				} else {
+					if opts.StatsPassword, err = generateStatsPassword(); err != nil {
+						return err
+					}
+					if err := st.Global().Put(serverKeysColl, serverKeyStatsPassword, []byte(opts.StatsPassword)); err != nil {
+						return err
+					}
+				}
+			} else if opts.StatsPassword, err = generateStatsPassword(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if pb, ok := st.Backend().(*postgres.Backend); ok {
+		if err := pb.WithAdvisoryLock(context.Background(), postgres.LockBootstrap, bootstrap); err != nil {
 			return nil, err
 		}
-		adminDoc := fmt.Sprintf(`{"username":%q,"admin":true,"public_key":%q}`, opts.AdminName, string(pubPEM))
-		if err := st.Global().Put("users", opts.AdminName, []byte(adminDoc)); err != nil {
-			return nil, err
-		}
-		if err := storeServerKey(st, serverKeyAdmin, adminPriv); err != nil {
-			return nil, err
-		}
+	} else if err := bootstrap(); err != nil {
+		return nil, err
 	}
 
 	// The webui key verifies management-console requests (X-Ops-Request-Source:
 	// web). It defaults to the admin key, so the --key-out key acts as the webui
 	// key without extra setup; a distinct key may be supplied via WebUIKey.
-	webuiPub := &adminPriv.PublicKey
+	webuiPub = &adminPriv.PublicKey
 	if len(opts.WebUIKey) > 0 {
+		var err error
 		webuiPub, err = parseWebUIKey(opts.WebUIKey)
 		if err != nil {
 			return nil, fmt.Errorf("parse webui key: %w", err)
 		}
-	}
-
-	validatorKeys := make(map[string][]byte, len(opts.Orgs))
-	for _, p := range plans {
-		if !p.create {
-			// Org was bootstrapped on a prior run; reuse its stored validator key.
-			validatorKeys[p.name] = auth.EncodePrivateKeyPEM(p.priv)
-			continue
-		}
-		validator, err := api.CreateOrganizationWithKey(st, p.name, p.name, p.priv)
-		if err != nil {
-			return nil, fmt.Errorf("create org %q: %w", p.name, err)
-		}
-		validatorKeys[p.name] = validator
-		if err := storeServerKey(st, serverKeyValidator(p.name), p.priv); err != nil {
-			return nil, err
-		}
-	}
-
-	// Orgs a durable store already held may have been created by an older
-	// version, whose stored clients container ACL predates erchef's org policy.
-	if err := upgradeOrgACLs(st); err != nil {
-		return nil, err
-	}
-
-	// Versions before typed ACL entries stored one untyped actors list per
-	// entry. It is converted before anything can create a client named like a
-	// user (see api.UpgradeACLActors).
-	if err := upgradeACLActors(st); err != nil {
-		return nil, err
-	}
-
-	// Versions before password hashing stored passwords as plain text.
-	if err := upgradePasswords(st); err != nil {
-		return nil, err
 	}
 
 	// Load a chef-repo into the first organization, if configured.
@@ -497,27 +633,6 @@ func New(opts Options) (*Server, error) {
 		}
 	}
 
-	// The cookbook file store cannot use Mixlib signing (clients transfer file
-	// bodies at URLs the server hands them, unsigned), so with authentication on
-	// it is protected by pre-signed URLs instead. The key is per-process: grants
-	// are short-lived and never persisted, so a restart simply invalidates any
-	// still-outstanding URL. With authentication off there is nothing to protect.
-	var fileStoreKey []byte
-	if !opts.DisableAuth {
-		fileStoreKey = make([]byte, 32)
-		if _, err := rand.Read(fileStoreKey); err != nil {
-			return nil, fmt.Errorf("generate file store key: %w", err)
-		}
-	}
-
-	// No fixed default password: one shipped in the source would be public. A
-	// fresh one per process is what an unconfigured server gets instead.
-	if opts.StatsPassword == "" {
-		if opts.StatsPassword, err = generateStatsPassword(); err != nil {
-			return nil, err
-		}
-	}
-
 	users, err := newUserNames(st)
 	if err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
@@ -539,8 +654,13 @@ func New(opts Options) (*Server, error) {
 		api.WithClock(opts.Now),
 		api.WithExternalURL(opts.ExternalURL),
 		api.WithDataCollector(opts.DataCollectorURL, opts.DataCollectorToken, opts.DataCollectorOpenProxy, opts.DataCollectorTimeout),
+		api.WithComplianceProfiles(opts.ComplianceProfilesURL, opts.DataCollectorToken, opts.DataCollectorTimeout),
 	)
 	s.api = apiInstance
+	if pb, ok := st.Backend().(*postgres.Backend); ok {
+		s.pgBridge = newNotifyBridge(opts.DB, pb, apiInstance, users, st)
+		s.pgBridge.registerMetrics(apiInstance.Metrics())
+	}
 	handler := apiInstance.Handler()
 	if !opts.DisableAuth {
 		handler = s.authMiddleware(handler)
@@ -618,6 +738,9 @@ func (s *Server) Start() error {
 // Stop gracefully shuts the server down and releases the store backend (e.g.
 // closes the SQLite handle).
 func (s *Server) Stop(ctx context.Context) error {
+	if s.pgBridge != nil {
+		s.pgBridge.close()
+	}
 	if s.httpSrv == nil {
 		return s.store.Close()
 	}

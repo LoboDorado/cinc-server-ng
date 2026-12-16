@@ -247,6 +247,18 @@ func (o *Org) GroupsGeneration() uint64 {
 	return o.groupsGen.Load()
 }
 
+// BumpGroupsGeneration advances the groups generation directly, for a
+// backend that can be shared by more than one process (postgres): a write to
+// another process's "groups" collection already advanced that process's own
+// counter via Org.noteWrite, but this process's store.Watch never fired for
+// a write it did not make, so nothing here would otherwise notice. Call it
+// when replaying such a write from elsewhere (see api.ReplayRemoteEvent).
+func (s *Store) BumpGroupsGeneration() {
+	if s.groupsGen != nil {
+		s.groupsGen.Add(1)
+	}
+}
+
 // Name returns the organization name.
 func (o *Org) Name() string { return o.name }
 
